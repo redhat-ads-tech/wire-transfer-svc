@@ -105,6 +105,13 @@
             <version>1.6.1</version>
         </dependency>
 
+        <!-- Partner bank SWIFT XML → JSON (CVE-2022-45688 / Lightwell org.json remediation) -->
+        <dependency>
+            <groupId>org.json</groupId>
+            <artifactId>json</artifactId>
+            <version>20220320</version>
+        </dependency>
+
         <!-- Test -->
         <dependency>
             <groupId>org.junit.jupiter</groupId>

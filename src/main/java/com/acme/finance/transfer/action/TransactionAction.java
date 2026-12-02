@@ -16,6 +16,7 @@ import org.apache.struts.action.ActionMessages;
 
 import com.acme.finance.transfer.dao.AccountDAO;
 import com.acme.finance.transfer.form.TransactionForm;
+import com.acme.finance.transfer.partner.SwiftMessageParser;
 
 /**
  * Struts Action to handle deposit and withdrawal transactions.
@@ -23,25 +24,34 @@ import com.acme.finance.transfer.form.TransactionForm;
 public class TransactionAction extends Action {
 
     private static final Log log = LogFactory.getLog(TransactionAction.class);
-    
+
     private AccountDAO accountDAO = new AccountDAO();
+    private SwiftMessageParser swiftMessageParser = new SwiftMessageParser();
 
     @Override
     public ActionForward execute(ActionMapping mapping, ActionForm form,
             HttpServletRequest request, HttpServletResponse response) throws Exception {
-        
+
         TransactionForm txForm = (TransactionForm) form;
         String transactionType = txForm.getTransactionType();
-        
-        log.info("TransactionAction: Processing " + transactionType + 
+
+        log.info("TransactionAction: Processing " + transactionType +
                  " for account " + txForm.getAccountId());
-        
+
         try {
+            // Optional partner-bank SWIFT XML on the request (settlement ingest).
+            String swiftXml = request.getParameter("swiftMessage");
+            if (swiftXml != null && !swiftXml.trim().isEmpty()) {
+                // Propagates JSONException today; adapt-plan should catch at this
+                // boundary after the org.json nesting-depth remediation lands.
+                request.setAttribute("swiftJson", swiftMessageParser.toJsonArray(swiftXml));
+            }
+
             Long accountId = Long.parseLong(txForm.getAccountId());
             BigDecimal amount = new BigDecimal(txForm.getAmount());
-            
+
             ActionMessages messages = new ActionMessages();
-            
+
             if ("DEPOSIT".equals(transactionType)) {
                 accountDAO.deposit(accountId, amount);
                 messages.add(ActionMessages.GLOBAL_MESSAGE, 

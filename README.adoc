@@ -17,9 +17,17 @@ This application is a sample used in the https://github.com/rhpds/lightwell-work
 | Dependency | Version | Notes
 | Apache Struts 1.x | 1.3.10 | End-of-life framework with multiple critical CVEs
 | H2 Database | 1.4.200 | Embedded database with known RCE vulnerabilities
+| org.json | 20220320 | CVE-2022-45688 (XML/JSON nesting DoS). Lightwell `20220320.0.0.rhlw-00003` adds a depth hard-stop; `SwiftMessageParserIT` is the adapt-plan junction fixture (passes upstream, fails after the bump).
 | Commons DBCP | 1.4 | Legacy connection pooling with known issues
 | Commons Logging | 1.2 | Older logging framework
 |===
+
+== Adapt-plan junction fixture
+
+`SwiftMessageParser` converts partner SWIFT XML via `JSONML`. Renovate owns the
+`pom.xml` bump to the `.rhlw` coordinate; when `build-pull-request` goes red on
+the pathological-depth IT, adapt-plan (code + tests only) is the remediation
+path — not a single combined dependency+code MR.
 
 == Build
 
