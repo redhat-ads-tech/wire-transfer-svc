@@ -25,6 +25,8 @@ spec:
       value: "{{ repo_owner }}/{{ repo_name }}"
     - name: target-branch
       value: "{{ target_branch }}"
+    - name: build-namespace
+      value: "{{ build-namespace }}"
   pipelineSpec:
     params:
       - name: repo-url
@@ -34,6 +36,7 @@ spec:
       - name: gitlab-api-url
       - name: project-path
       - name: target-branch
+      - name: build-namespace
     tasks:
       - name: fetch-source
         taskRef:
@@ -164,6 +167,7 @@ spec:
             - { name: GITLAB_API_URL }
             - { name: PROJECT_PATH }
             - { name: MAVEN_MIRROR_URL }
+            - { name: build-namespace }
           workspaces:
             - name: source
           steps:
@@ -618,6 +622,180 @@ spec:
                              if k != "risk_class"
                              and (results.get(k) or {}).get("status") != "passed"]
                 if not_green:
+                    # ADR-070/071: first failure → MODE=plan (issue only).
+                    # Adapt fix MR still red → Dev Spaces workspace + issue comment.
+                    # This build-pull-request still exits Failed so merge stays blocked.
+                    import datetime as _dt, uuid as _uuid, subprocess
+                    run_name = os.environ.get("PIPELINERUN") or "build-pull-request"
+                    build_ns = """$(params.build-namespace)"""
+                    if not build_ns or build_ns.startswith("$("):
+                        build_ns = os.environ.get("BUILD_NAMESPACE") or "build-unknown"
+                    project_path = "$(params.PROJECT_PATH)"
+                    marker = f"lightwell-adapt:{project_path}:{iid}:{run_name}"
+                    bundle = {
+                        "project_path": project_path,
+                        "mr_iid": int(iid) if str(iid).isdigit() else iid,
+                        "pipeline_run": run_name,
+                        "failing": [{"check": lab, "status": st} for lab, st in not_green],
+                        "results": results,
+                        "marker": marker,
+                        "generated_at": _dt.datetime.utcnow().isoformat() + "Z",
+                    }
+                    bundle_path = os.path.join(os.getcwd(), "lightwell-failure-bundle.json")
+                    with open(bundle_path, "w", encoding="utf-8") as bf:
+                        json.dump(bundle, bf, indent=2)
+                    print("Wrote", bundle_path)
+
+                    branch = ""
+                    try:
+                        branch = subprocess.check_output(
+                            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                            cwd=os.getcwd(), text=True).strip()
+                    except Exception:
+                        branch = ""
+                    is_adapt_fix = branch.startswith("lightwell/adapt-")
+
+                    token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+                    ca_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+                    ns_path = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+                    try:
+                        with open(token_path) as tf:
+                            satoken = tf.read().strip()
+                        with open(ns_path) as nf:
+                            my_ns = nf.read().strip()
+                        target_ns = build_ns if build_ns and "unknown" not in build_ns else my_ns
+                        host = os.environ.get("KUBERNETES_SERVICE_HOST")
+                        port = os.environ.get("KUBERNETES_SERVICE_PORT_HTTPS") or os.environ.get("KUBERNETES_SERVICE_PORT") or "443"
+                        ctx_k8s = ssl.create_default_context(cafile=ca_path)
+
+                        def k8s(method, api_path, payload=None):
+                            req = urllib.request.Request(
+                                f"https://{host}:{port}{api_path}",
+                                method=method,
+                                data=(json.dumps(payload).encode() if payload is not None else None),
+                                headers={
+                                    "Authorization": f"Bearer {satoken}",
+                                    "Content-Type": "application/json",
+                                    "Accept": "application/json",
+                                },
+                            )
+                            with urllib.request.urlopen(req, context=ctx_k8s, timeout=30) as resp:
+                                raw = resp.read().decode() or "{}"
+                                return json.loads(raw)
+
+                        if is_adapt_fix:
+                            # Second failure: open Dev Spaces workspace + comment on issue.
+                            guid = target_ns.replace("build-", "", 1) if target_ns.startswith("build-") else "unknown"
+                            ds_ns = f"devspaces-{guid}"
+                            cm = {}
+                            try:
+                                cm = k8s("GET", f"/api/v1/namespaces/{target_ns}/configmaps/adapt-plan-devspaces")
+                            except Exception as exc:
+                                print(f"WARN: adapt-plan-devspaces ConfigMap: {exc}", file=sys.stderr)
+                            ds_ns = (cm.get("data") or {}).get("DEVSPACES_NS") or ds_ns
+                            factory_base = (cm.get("data") or {}).get("FACTORY_BASE") or f"https://devspaces.{guid}"
+                            # Resolve Closes #N from MR description
+                            issue_iid = None
+                            m = re.search(r"(?i)closes\s+#(\d+)", desc or "")
+                            if m:
+                                issue_iid = m.group(1)
+                            repo_url = "$(params.GITLAB_API_URL)"
+                            if repo_url.endswith(".git"):
+                                clone = repo_url
+                            else:
+                                clone = repo_url.rstrip("/") + ".git"
+                            ws_name = ("adapt-" + (issue_iid or str(iid)) + "-" + _uuid.uuid4().hex[:6]).lower()[:63]
+                            dw = {
+                                "apiVersion": "workspace.devfile.io/v1alpha2",
+                                "kind": "DevWorkspace",
+                                "metadata": {
+                                    "name": ws_name,
+                                    "namespace": ds_ns,
+                                    "labels": {
+                                        "app": "adapt-plan",
+                                        "lightwell.mr": str(iid),
+                                        "lightwell.issue": str(issue_iid or ""),
+                                    },
+                                },
+                                "spec": {
+                                    "started": True,
+                                    "routingClass": "che",
+                                    "template": {
+                                        "projects": [{
+                                            "name": "app",
+                                            "git": {
+                                                "remotes": {"origin": clone},
+                                                "checkoutFrom": {"revision": branch or "main"},
+                                            },
+                                        }],
+                                        "components": [{
+                                            "name": "tools",
+                                            "container": {
+                                                "image": "quay.io/devfile/universal-developer-image:ubi8-latest",
+                                                "memoryLimit": "2Gi",
+                                                "mountSources": True,
+                                            },
+                                        }],
+                                    },
+                                },
+                            }
+                            try:
+                                k8s("POST", f"/apis/workspace.devfile.io/v1alpha2/namespaces/{ds_ns}/devworkspaces", dw)
+                                print(f"Created DevWorkspace/{ws_name} in {ds_ns}")
+                            except Exception as exc:
+                                print(f"WARN: DevWorkspace create failed: {exc}", file=sys.stderr)
+                            factory = f"{factory_base.rstrip('/')}/#{clone}?revision={branch or 'main'}"
+                            note = (
+                                "## Dev Spaces workspace\n\n"
+                                "Adapt-plan implementation still failed automated checks.\n\n"
+                                f"Open the repository in OpenShift Dev Spaces:\n{factory}\n\n"
+                                f"Workspace: `{ds_ns}/{ws_name}` (branch `{branch}`).\n"
+                            )
+                            if issue_iid:
+                                try:
+                                    call("POST", f"/projects/{proj}/issues/{issue_iid}/notes", {"body": note})
+                                    print(f"Commented Dev Spaces link on issue !{issue_iid}")
+                                except Exception as exc:
+                                    print(f"WARN: issue note failed: {exc}", file=sys.stderr)
+                            else:
+                                try:
+                                    call("POST", f"/projects/{proj}/merge_requests/{iid}/notes", {"body": note})
+                                    print(f"Commented Dev Spaces link on MR !{iid}")
+                                except Exception as exc:
+                                    print(f"WARN: MR note failed: {exc}", file=sys.stderr)
+                        else:
+                            # First failure: plan-only adapt-plan PipelineRun.
+                            run_id = f"{iid}-{_uuid.uuid4().hex[:8]}"
+                            pr_name = ("adapt-" + run_id).lower()[:63].strip("-")
+                            body = {
+                                "apiVersion": "tekton.dev/v1",
+                                "kind": "PipelineRun",
+                                "metadata": {
+                                    "name": pr_name,
+                                    "namespace": target_ns,
+                                    "labels": {
+                                        "app": "adapt-plan",
+                                        "lightwell.flow": "adapt-plan",
+                                        "lightwell.adapt-mode": "plan",
+                                    },
+                                },
+                                "spec": {
+                                    "pipelineRef": {"name": "adapt-plan"},
+                                    "params": [
+                                        {"name": "bundle-json", "value": json.dumps(bundle)},
+                                        {"name": "run-id", "value": run_id},
+                                        {"name": "mode", "value": "plan"},
+                                    ],
+                                    "taskRunTemplate": {
+                                        "serviceAccountName": "pipeline",
+                                    },
+                                },
+                            }
+                            created = k8s("POST", f"/apis/tekton.dev/v1/namespaces/{target_ns}/pipelineruns", body)
+                            print(f"Kicked off adapt-plan MODE=plan PipelineRun {created.get('metadata',{}).get('name')} in {target_ns}")
+                    except Exception as exc:
+                        print(f"WARN: adapt-plan / Dev Spaces kickoff failed: {exc}", file=sys.stderr)
+
                     sys.exit("Automated validation is not green: "
                              + "; ".join(f"{lab} is {st}" for lab, st in not_green))
                 print("All automated checks passed; the merge request is clear to merge.")
@@ -628,6 +806,7 @@ spec:
           - { name: GITLAB_API_URL, value: "$(params.gitlab-api-url)" }
           - { name: PROJECT_PATH, value: "$(params.project-path)" }
           - { name: MAVEN_MIRROR_URL, value: "$(params.maven-mirror-url)" }
+          - { name: build-namespace, value: "$(params.build-namespace)" }
     workspaces:
       - name: source
       - name: git-credentials
