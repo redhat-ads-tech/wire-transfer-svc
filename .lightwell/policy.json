@@ -1,0 +1,6 @@
+{
+  "remediation_owner": "ao",
+  "approval": "needs_approval",
+  "riskClass": "HIGH",
+  "riskRationale": "Payment-critical / PCI-scoped system - requires human review"
+}
