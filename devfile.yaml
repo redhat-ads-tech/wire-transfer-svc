@@ -5,6 +5,18 @@ metadata:
   description: Java/Maven toolchain with OpenCode wired to the tenant LiteLLM gateway
 attributes:
   controller.devfile.io/storage-type: per-user
+  # Focus the Explorer on this repo (MCA / Dev Spaces pattern).
+  vscode-projects:
+    - wire-transfer-svc
+projects:
+  # Required for Dev Spaces to clone into /projects (empty without this).
+  # Tenant seed rewrites origin → GitLab acme-{guid}/… and revision → main.
+  - name: wire-transfer-svc
+    git:
+      remotes:
+        origin: https://github.com/redhat-ads-tech/wire-transfer-svc.git
+      checkoutFrom:
+        revision: v2-main
 components:
   - name: tools
     container:

@@ -411,11 +411,14 @@ spec:
                     factory_base = f"https://devspaces.{guid_guess}"
                 workspace_name = ((data.get("WORKSPACE_NAME") if "data" in locals() else None) or "acme-labs")
                 app_name = project_path.strip("/").split("/")[-1] if project_path else "benefits-mgmt-app"
-                if factory_base and gitlab_web and project_path:
-                    factory = (
-                        f"{factory_base.rstrip('/')}/#"
-                        f"{gitlab_web.rstrip('/')}/{project_path.strip('/')}?existing={workspace_name}"
-                    )
+                ds_ns = ((data.get("DEVSPACES_NS") if "data" in locals() else None) or "")
+                if not ds_ns and project_path:
+                    grp = project_path.strip("/").split("/")[0]
+                    if grp.startswith("acme-") and len(grp) > 5:
+                        ds_ns = f"devspaces-{grp[5:]}"
+                guid = ds_ns[len("devspaces-"):] if ds_ns.startswith("devspaces-") else ""
+                if factory_base and guid and workspace_name:
+                    factory = f"{factory_base.rstrip('/')}/user-{guid}/{workspace_name}/"
                 if factory:
                     marker = "## Open in Dev Spaces"
                     if marker not in desc:
@@ -828,9 +831,15 @@ spec:
                             gitlab_web = (cm.get("data") or {}).get("GITLAB_WEB") or "/".join(clone.split("/")[:3])
                             ws_existing = (cm.get("data") or {}).get("WORKSPACE_NAME") or "acme-labs"
                             app_name = repo_path.strip("/").split("/")[-1]
+                            ds_ns = (cm.get("data") or {}).get("DEVSPACES_NS") or ""
+                            if not ds_ns:
+                                grp = (repo_path or "").strip("/").split("/")[0]
+                                if grp.startswith("acme-") and len(grp) > 5:
+                                    ds_ns = f"devspaces-{grp[5:]}"
+                            guid = ds_ns[len("devspaces-"):] if ds_ns.startswith("devspaces-") else ""
                             factory = (
-                                f"{factory_base.rstrip('/')}/#"
-                                f"{gitlab_web.rstrip('/')}/{repo_path.strip('/')}?existing={ws_existing}"
+                                f"{factory_base.rstrip('/')}/user-{guid}/{ws_existing}/"
+                                if guid else ""
                             )
                             note = (
                                 "## Dev Spaces workspace\n\n"
