@@ -234,6 +234,41 @@ spec:
                 unit = tally("**/target/surefire-reports/TEST-*.xml")
                 integ = tally("**/target/failsafe-reports/TEST-*.xml")
 
+                def collect_failures(pattern, limit=8):
+                    """Exact Failsafe/Surefire failure/error details for adapt-plan issues."""
+                    out = []
+                    for p in glob.glob(pattern, recursive=True):
+                        if "baseline-build" in p.split(os.sep):
+                            continue
+                        try:
+                            root = ET.parse(p).getroot()
+                        except ET.ParseError:
+                            continue
+                        for case in root.iter("testcase"):
+                            node = case.find("failure")
+                            kind = "failure"
+                            if node is None:
+                                node = case.find("error")
+                                kind = "error"
+                            if node is None:
+                                continue
+                            out.append({
+                                "classname": case.get("classname") or "",
+                                "name": case.get("name") or "",
+                                "type": kind,
+                                "message": (node.get("message") or "")[:800],
+                                "stacktrace": ((node.text or "").strip())[:6000],
+                                "report": p,
+                            })
+                            if len(out) >= limit:
+                                return out
+                    return out
+
+                test_failures = (
+                    collect_failures("**/target/failsafe-reports/TEST-*.xml")
+                    + collect_failures("**/target/surefire-reports/TEST-*.xml")
+                )[:8]
+
                 def row(res, label):
                     if res is None:
                         return None  # not run — leave Pending rather than guess
@@ -250,6 +285,13 @@ spec:
                     r = row(res, label)
                     if r:
                         results[key] = r
+                if test_failures and results.get("integration_tests", {}).get("status") == "failed":
+                    first = test_failures[0]
+                    results["integration_tests"]["failure"] = {
+                        "classname": first.get("classname"),
+                        "name": first.get("name"),
+                        "message": first.get("message"),
+                    }
 
                 # ---- checks that need the remediated coordinate ------------
                 # Read it back out of the MR body's handoff block rather than
@@ -724,6 +766,7 @@ spec:
                         "pipeline_run": run_name,
                         "failing": [{"check": lab, "status": st} for lab, st in not_green],
                         "results": results,
+                        "test_failures": test_failures,
                         "marker": marker,
                         "generated_at": _dt.datetime.utcnow().isoformat() + "Z",
                     }
