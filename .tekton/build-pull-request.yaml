@@ -403,27 +403,35 @@ spec:
                     data = cm.get("data") or {}
                     factory_base = data.get("FACTORY_BASE") or factory_base
                     gitlab_web = data.get("GITLAB_WEB") or gitlab_web
+                    # workspace_name read later from data
                 except Exception as exc:
                     print(f"WARN: factory ConfigMap lookup: {exc}", file=sys.stderr)
                 if not factory_base:
                     guid_guess = (build_ns_early or "").replace("build-", "", 1) or "unknown"
                     factory_base = f"https://devspaces.{guid_guess}"
-                if factory_base and gitlab_web and project_path and branch:
+                workspace_name = ((data.get("WORKSPACE_NAME") if "data" in locals() else None) or "acme-labs")
+                app_name = project_path.strip("/").split("/")[-1] if project_path else "benefits-mgmt-app"
+                if factory_base and gitlab_web and project_path:
                     factory = (
                         f"{factory_base.rstrip('/')}/#"
-                        f"{gitlab_web.rstrip('/')}/{project_path.strip('/')}/-/tree/{branch}"
+                        f"{gitlab_web.rstrip('/')}/{project_path.strip('/')}?existing={workspace_name}"
                     )
                 if factory:
                     marker = "## Open in Dev Spaces"
                     if marker not in desc:
                         desc = desc.rstrip() + (
                             f"\n\n{marker}\n\n"
-                            f"[Open this branch in OpenShift Dev Spaces]({factory})\n\n"
-                            "On-demand workspace (Java/Maven + OpenCode). Nothing starts until you open the link.\n"
+                            f"[Open the pre-warmed Acme workspace]({factory})\n\n"
+                            "Workspace already has all three Acme apps on `main` "
+                            "(Java/Maven + OpenCode).\n\n"
+                            "After it opens, checkout this MR branch:\n\n"
+                            "```bash\n"
+                            f"cd /projects/{app_name} && git fetch origin && git checkout {branch}\n"
+                            "```\n"
                         )
                         try:
                             call("PUT", f"/projects/{proj}/merge_requests/{iid}", {"description": desc})
-                            print(f"Added Dev Spaces factory link to MR !{iid}")
+                            print(f"Added Dev Spaces existing-workspace link to MR !{iid}")
                         except Exception as exc:
                             print(f"WARN: could not add factory section: {exc}", file=sys.stderr)
                     if sha:
@@ -431,13 +439,12 @@ spec:
                             call("POST", f"/projects/{proj}/statuses/{sha}", {
                                 "state": "success",
                                 "name": "devspaces/open",
-                                "description": "Open in Dev Spaces",
+                                "description": "Open pre-warmed Acme workspace",
                                 "target_url": factory,
                             })
                             print(f"Posted commit status devspaces/open for {sha[:12]}")
                         except Exception as exc:
                             print(f"WARN: commit status failed: {exc}", file=sys.stderr)
-
                 gav = coords(desc)
                 if gav:
                     group, artifact, new_v, old_v = gav
@@ -819,17 +826,18 @@ spec:
                                 print(f"WARN: DevWorkspace create failed: {exc}", file=sys.stderr)
                             repo_path = "$(params.PROJECT_PATH)"
                             gitlab_web = (cm.get("data") or {}).get("GITLAB_WEB") or "/".join(clone.split("/")[:3])
-                            tree_branch = branch or "main"
+                            ws_existing = (cm.get("data") or {}).get("WORKSPACE_NAME") or "acme-labs"
+                            app_name = repo_path.strip("/").split("/")[-1]
                             factory = (
                                 f"{factory_base.rstrip('/')}/#"
-                                f"{gitlab_web.rstrip('/')}/{repo_path.strip('/')}/-/tree/{tree_branch}"
+                                f"{gitlab_web.rstrip('/')}/{repo_path.strip('/')}?existing={ws_existing}"
                             )
                             note = (
                                 "## Dev Spaces workspace\n\n"
                                 "Adapt-plan implementation still failed automated checks.\n\n"
-                                f"[Open this branch in OpenShift Dev Spaces]({factory})\n\n"
-                                f"Workspace: `{ds_ns}/{ws_name}` (branch `{branch}`). "
-                                "Eager DevWorkspace is created only on adapt re-fail (ADR-072).\n"
+                                f"[Open the pre-warmed Acme workspace]({factory})\n\n"
+                                f"Then: `cd /projects/{app_name} && git fetch origin && git checkout {branch}`\n\n"
+                                f"Optional escalated workspace: `{ds_ns}/{ws_name}` (ADR-072).\n"
                             )
                             if issue_iid:
                                 try:
