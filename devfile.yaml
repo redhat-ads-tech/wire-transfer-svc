@@ -1,0 +1,80 @@
+schemaVersion: 2.2.0
+metadata:
+  name: acme-java-opencode
+  displayName: Acme Java + OpenCode
+  description: Java/Maven toolchain with OpenCode wired to the tenant LiteLLM gateway
+attributes:
+  controller.devfile.io/storage-type: per-user
+components:
+  - name: tools
+    container:
+      image: quay.io/devfile/universal-developer-image:ubi8-latest
+      memoryLimit: 4Gi
+      memoryRequest: 2Gi
+      cpuLimit: 2000m
+      cpuRequest: 500m
+      mountSources: true
+      sourceMapping: /projects
+      env:
+        - name: HOME
+          value: /home/user
+commands:
+  - id: install-opencode
+    exec:
+      component: tools
+      workingDir: /projects
+      label: Install OpenCode CLI
+      commandLine: |
+        set -e
+        if command -v opencode >/dev/null 2>&1; then
+          echo "opencode already installed: $(command -v opencode)"
+          exit 0
+        fi
+        mkdir -p "$HOME/.local/bin"
+        curl -fsSL https://opencode.ai/install | bash
+        export PATH="$HOME/.local/bin:$PATH"
+        command -v opencode
+  - id: configure-opencode
+    exec:
+      component: tools
+      workingDir: /projects
+      label: Configure OpenCode for LiteLLM
+      commandLine: |
+        set -e
+        mkdir -p "$HOME/.config/opencode"
+        if [ -n "${OPENCODE_CONFIG_CONTENT:-}" ]; then
+          printf '%s\n' "$OPENCODE_CONFIG_CONTENT" > "$HOME/.config/opencode/opencode.json"
+          echo "Wrote OpenCode config from OPENCODE_CONFIG_CONTENT"
+        elif [ ! -f "$HOME/.config/opencode/opencode.json" ]; then
+          cat > "$HOME/.config/opencode/opencode.json" <<'EOF'
+        {
+          "model": "litellm/default",
+          "permission": "allow",
+          "provider": {
+            "litellm": {
+              "npm": "@ai-sdk/openai-compatible",
+              "name": "LiteLLM",
+              "options": {
+                "baseURL": "http://litellm.local",
+                "apiKey": "{env:OPENAI_API_KEY}"
+              },
+              "models": {
+                "default": { "name": "default" }
+              }
+            }
+          }
+        }
+        EOF
+          echo "Wrote placeholder OpenCode config (set OPENCODE_CONFIG_CONTENT in the tenant)"
+        fi
+        if [ -z "${OPENAI_API_KEY:-}" ]; then
+          echo "WARN: OPENAI_API_KEY is empty — mount opencode-llm from devspaces-{guid}"
+        else
+          echo "OPENAI_API_KEY is set"
+        fi
+        java -version 2>&1 | head -1 || true
+        mvn -version 2>&1 | head -1 || true
+events:
+  postStart:
+    - install-opencode
+    - configure-opencode
