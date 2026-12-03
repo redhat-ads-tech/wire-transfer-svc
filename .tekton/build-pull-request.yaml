@@ -417,8 +417,17 @@ spec:
                     if grp.startswith("acme-") and len(grp) > 5:
                         ds_ns = f"devspaces-{grp[5:]}"
                 guid = ds_ns[len("devspaces-"):] if ds_ns.startswith("devspaces-") else ""
-                if factory_base and guid and workspace_name:
-                    factory = f"{factory_base.rstrip('/')}/user-{guid}/{workspace_name}/"
+                if factory_base and ds_ns and workspace_name:
+                    guid = ""
+                if ds_ns.startswith("user-") and ds_ns.endswith("-devspaces"):
+                    guid = ds_ns[len("user-"):-len("-devspaces")]
+                elif ds_ns.startswith("devspaces-"):
+                    guid = ds_ns[len("devspaces-"):]
+                if not guid and project_path:
+                    grp = project_path.strip("/").split("/")[0]
+                    if grp.startswith("acme-") and len(grp) > 5:
+                        guid = grp[5:]
+                factory = f"{factory_base.rstrip('/')}/user-{guid}/{workspace_name}/3100/" if guid else ""
                 if factory:
                     marker = "## Open in Dev Spaces"
                     if marker not in desc:
@@ -838,8 +847,11 @@ spec:
                                     ds_ns = f"devspaces-{grp[5:]}"
                             guid = ds_ns[len("devspaces-"):] if ds_ns.startswith("devspaces-") else ""
                             factory = (
-                                f"{factory_base.rstrip('/')}/user-{guid}/{ws_existing}/"
-                                if guid else ""
+                                (
+                                f"{factory_base.rstrip('/')}/user-{(ds_ns[len('user-'):-len('-devspaces')] if ds_ns.startswith('user-') and ds_ns.endswith('-devspaces') else (ds_ns[len('devspaces-'):] if ds_ns.startswith('devspaces-') else ''))}/{ws_existing}/3100/"
+                                if ds_ns else ""
+                            )
+                                if ds_ns else ""
                             )
                             note = (
                                 "## Dev Spaces workspace\n\n"
