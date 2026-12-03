@@ -104,7 +104,12 @@ spec:
               '--build-arg=COMMIT_MSG=$(params.commit-title)'
       - name: generate-upload-sbom
         runAfter: [build-image]
+        workspaces:
+          - { name: dockerconfig, workspace: docker-credentials }
         taskSpec:
+          workspaces:
+            - name: dockerconfig
+              description: Nexus OCI pull credentials (same secret buildah used to push)
           params:
             - { name: IMAGE }
             - { name: SOURCE_NAME }
@@ -119,6 +124,10 @@ spec:
               image: registry.access.redhat.com/ubi9-minimal:latest
               volumeMounts:
                 - { name: sbom-output, mountPath: /tmp/sbom }
+              env:
+                # syft registry: pulls need the same dockerconfig buildah used.
+                - name: DOCKER_CONFIG
+                  value: /tekton/home/.docker
               script: |
                 #!/usr/bin/env bash
                 set -euo pipefail
@@ -128,6 +137,16 @@ spec:
                 curl -sSfL https://get.anchore.io/syft | sh -s -- -b /tmp/bin
                 export PATH="/tmp/bin:${PATH}"
                 unset SSL_CERT_DIR
+                mkdir -p "${DOCKER_CONFIG}"
+                if [ -f /workspace/dockerconfig/.dockerconfigjson ]; then
+                  cp /workspace/dockerconfig/.dockerconfigjson "${DOCKER_CONFIG}/config.json"
+                elif [ -f /workspace/dockerconfig/config.json ]; then
+                  cp /workspace/dockerconfig/config.json "${DOCKER_CONFIG}/config.json"
+                else
+                  echo "ERROR: dockerconfig workspace has no .dockerconfigjson" >&2
+                  ls -la /workspace/dockerconfig >&2 || true
+                  exit 1
+                fi
                 echo "Generating SBOM for $(params.IMAGE)..."
                 syft "registry:$(params.IMAGE)" \
                   --source-name "$(params.SOURCE_NAME)" \
