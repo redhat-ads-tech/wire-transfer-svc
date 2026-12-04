@@ -760,6 +760,20 @@ spec:
                         build_ns = os.environ.get("BUILD_NAMESPACE") or "build-unknown"
                     project_path = "$(params.PROJECT_PATH)"
                     marker = f"lightwell-adapt:{project_path}:{iid}:{run_name}"
+                    dep = None
+                    cve_id = ""
+                    try:
+                        g = coords(desc)
+                        if g:
+                            dep = {"group": g[0], "artifact": g[1], "version": g[2], "previous": g[3]}
+                    except Exception:
+                        pass
+                    try:
+                        m_cve = re.search(r"CVE-\d{4}-\d+", (desc or "") + " " + (mr.get("title") or ""), re.I)
+                        if m_cve:
+                            cve_id = m_cve.group(0).upper()
+                    except Exception:
+                        pass
                     bundle = {
                         "project_path": project_path,
                         "mr_iid": int(iid) if str(iid).isdigit() else iid,
@@ -767,6 +781,8 @@ spec:
                         "failing": [{"check": lab, "status": st} for lab, st in not_green],
                         "results": results,
                         "test_failures": test_failures,
+                        "dependency": dep,
+                        "cve_id": cve_id,
                         "marker": marker,
                         "generated_at": _dt.datetime.utcnow().isoformat() + "Z",
                     }
