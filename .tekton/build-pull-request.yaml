@@ -783,6 +783,28 @@ spec:
                     except Exception:
                         branch = ""
                     is_adapt_fix = branch.startswith("lightwell/adapt-")
+                    # One-MR flow (ADR-082): after apply, adapts land on the Renovate
+                    # branch. Detect re-failure via plan issue labeled applied for this MR.
+                    issue_iid = None
+                    if not is_adapt_fix and str(iid).isdigit():
+                        try:
+                            issues = call(
+                                "GET",
+                                f"/projects/{proj}/issues?labels=lightwell-adapt-applied&state=all&per_page=50",
+                            )
+                            for iss in issues or []:
+                                body = iss.get("description") or ""
+                                if (
+                                    f"lightwell-adapt:{project_path}:{iid}:" in body
+                                    or f"Merge request:** !{iid}" in body
+                                    or f"Merge request: !{iid}" in body
+                                ):
+                                    is_adapt_fix = True
+                                    issue_iid = str(iss.get("iid") or "")
+                                    print(f"Re-failure after adapt on MR !{iid} (issue !{issue_iid})")
+                                    break
+                        except Exception as exc:
+                            print(f"WARN: adapt-applied issue lookup failed: {exc}", file=sys.stderr)
 
                     token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
                     ca_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
@@ -823,11 +845,11 @@ spec:
                                 print(f"WARN: adapt-plan-devspaces ConfigMap: {exc}", file=sys.stderr)
                             ds_ns = (cm.get("data") or {}).get("DEVSPACES_NS") or ds_ns
                             factory_base = (cm.get("data") or {}).get("FACTORY_BASE") or f"https://devspaces.{guid}"
-                            # Resolve Closes #N from MR description
-                            issue_iid = None
-                            m = re.search(r"(?i)closes\s+#(\d+)", desc or "")
-                            if m:
-                                issue_iid = m.group(1)
+                            # Prefer issue from adapt-applied lookup; else Closes #N (legacy two-MR).
+                            if not issue_iid:
+                                m = re.search(r"(?i)closes\s+#(\d+)", desc or "")
+                                if m:
+                                    issue_iid = m.group(1)
                             repo_url = "$(params.GITLAB_API_URL)"
                             if repo_url.endswith(".git"):
                                 clone = repo_url
