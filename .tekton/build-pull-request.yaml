@@ -793,6 +793,7 @@ spec:
 
                     branch = ""
                     try:
+                        subprocess.run(["git", "config", "--global", "--add", "safe.directory", os.getcwd()], check=False)
                         branch = subprocess.check_output(
                             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
                             cwd=os.getcwd(), text=True).strip()
