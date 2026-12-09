@@ -5,12 +5,9 @@ metadata:
   description: Java/Maven toolchain with OpenCode wired to the tenant LiteLLM gateway
 attributes:
   controller.devfile.io/storage-type: per-user
-  # Focus the Explorer on this repo (MCA / Dev Spaces pattern).
   vscode-projects:
     - wire-transfer-svc
 projects:
-  # Required for Dev Spaces to clone into /projects (empty without this).
-  # Tenant seed rewrites origin → GitLab acme-{guid}/… and revision → main.
   - name: wire-transfer-svc
     git:
       remotes:
@@ -37,55 +34,36 @@ commands:
       workingDir: /projects
       label: Install OpenCode CLI
       commandLine: |
-        set -e
+        set +e
+        export PATH="$HOME/.local/bin:$PATH"
         if command -v opencode >/dev/null 2>&1; then
           echo "opencode already installed: $(command -v opencode)"
           exit 0
         fi
         mkdir -p "$HOME/.local/bin"
-        curl -fsSL https://opencode.ai/v2/install | bash
-        export PATH="$HOME/.local/bin:$PATH"
-        command -v opencode
+        if curl -fsSL https://opencode.ai/v2/install | bash; then
+          command -v opencode && exit 0
+        fi
+        echo "WARN: opencode install failed; install later from the terminal"
+        exit 0
   - id: configure-opencode
     exec:
       component: tools
       workingDir: /projects
       label: Configure OpenCode for LiteLLM
       commandLine: |
-        set -e
+        set +e
         mkdir -p "$HOME/.config/opencode"
         if [ -n "${OPENCODE_CONFIG_CONTENT:-}" ]; then
           printf '%s\n' "$OPENCODE_CONFIG_CONTENT" > "$HOME/.config/opencode/opencode.json"
           echo "Wrote OpenCode config from OPENCODE_CONFIG_CONTENT"
-        elif [ ! -f "$HOME/.config/opencode/opencode.json" ]; then
-          cat > "$HOME/.config/opencode/opencode.json" <<'EOF'
-        {
-          "model": "litellm/default",
-          "permission": "allow",
-          "provider": {
-            "litellm": {
-              "npm": "@ai-sdk/openai-compatible",
-              "name": "LiteLLM",
-              "options": {
-                "baseURL": "http://litellm.local",
-                "apiKey": "{env:OPENAI_API_KEY}"
-              },
-              "models": {
-                "default": { "name": "default" }
-              }
-            }
-          }
-        }
-        EOF
-          echo "Wrote placeholder OpenCode config (set OPENCODE_CONFIG_CONTENT in the tenant)"
         fi
-        if [ -z "${OPENAI_API_KEY:-}" ]; then
-          echo "WARN: OPENAI_API_KEY is empty — mount opencode-llm from devspaces-{guid}"
-        else
-          echo "OPENAI_API_KEY is set"
+        if [ -f "$HOME/.git-credentials" ]; then
+          git config --global credential.helper store
         fi
         java -version 2>&1 | head -1 || true
         mvn -version 2>&1 | head -1 || true
+        exit 0
 events:
   postStart:
     - install-opencode
