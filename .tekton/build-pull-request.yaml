@@ -422,11 +422,11 @@ spec:
                 repo_url = f"{gitlab_web}/{project_path}"
                 factory = f"{devspaces_base}/#{repo_url}/-/tree/{branch}" if devspaces_base and branch else ""
                 if factory:
-                    marker = "## Open in Dev Spaces"
+                    marker = "---\n_To review or edit"
                     if marker not in desc:
                         desc = desc.rstrip() + (
-                            f"\n\n{marker}\n\n"
-                            f"[Open this branch in Dev Spaces]({factory})\n"
+                            f"\n\n---\n_To review or edit this change with OpenCode, "
+                            f"[open in Dev Spaces]({factory})._\n"
                         )
                         try:
                             call("PUT", f"/projects/{proj}/merge_requests/{iid}", {"description": desc})
