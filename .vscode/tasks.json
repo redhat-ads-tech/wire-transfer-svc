@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Start OpenCode",
+      "type": "shell",
+      "command": "until [ -x ~/.opencode/bin/opencode ]; do sleep 1; done; ~/.opencode/bin/opencode",
+      "runOptions": {
+        "runOn": "folderOpen"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "isBackground": true,
+      "problemMatcher": []
+    }
+  ]
+}
