@@ -5,15 +5,6 @@ metadata:
   description: Java/Maven toolchain with OpenCode wired to the tenant LiteLLM gateway
 attributes:
   controller.devfile.io/storage-type: per-user
-  vscode-projects:
-    - wire-transfer-svc
-projects:
-  - name: wire-transfer-svc
-    git:
-      remotes:
-        origin: https://github.com/redhat-ads-tech/wire-transfer-svc.git
-      checkoutFrom:
-        revision: v2-main
 components:
   - name: tools
     container:
