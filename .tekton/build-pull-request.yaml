@@ -749,6 +749,22 @@ spec:
                              for k, lab in CHECKS
                              if k != "risk_class"
                              and (results.get(k) or {}).get("status") != "passed"]
+
+                lw_label = "lightwell/adapt" if not_green else "lightwell/clean"
+                lw_color = "#e24329" if not_green else "#428f41"
+                try:
+                    call("POST", f"/projects/{proj}/labels",
+                         {"name": lw_label, "color": lw_color})
+                except Exception:
+                    pass
+                try:
+                    call("PUT", f"/projects/{proj}/merge_requests/{iid}",
+                         {"add_labels": lw_label,
+                          "remove_labels": "lightwell/clean" if not_green else "lightwell/adapt"})
+                    print(f"Labeled MR !{iid}: {lw_label}")
+                except Exception as exc:
+                    print(f"WARN: label failed: {exc}", file=sys.stderr)
+
                 if not_green:
                     # ADR-070/071: first failure → MODE=plan (issue only).
                     # Adapt fix MR still red → Dev Spaces workspace + issue comment.
