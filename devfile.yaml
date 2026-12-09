@@ -43,7 +43,7 @@ commands:
           exit 0
         fi
         mkdir -p "$HOME/.local/bin"
-        curl -fsSL https://opencode.ai/install | bash
+        curl -fsSL https://opencode.ai/v2/install | bash
         export PATH="$HOME/.local/bin:$PATH"
         command -v opencode
   - id: configure-opencode
