@@ -413,79 +413,24 @@ spec:
                     print("MR has no Lightwell validation block; nothing to update.")
                     sys.exit(0)
 
-                # ADR-077: factory URL on every Lightwell MR (status + description).
-                # Eager DevWorkspace stays ADR-072-only (adapt re-fail below).
                 branch = mr.get("source_branch") or ""
                 sha = mr.get("sha") or ""
                 project_path = "$(params.PROJECT_PATH)"
                 gitlab_web = "/".join("$(params.GITLAB_API_URL)".split("/")[0:3])
-                factory_base = ""
-                build_ns_early = """$(params.build-namespace)"""
-                if not build_ns_early or build_ns_early.startswith("$("):
-                    build_ns_early = os.environ.get("BUILD_NAMESPACE") or ""
-                factory = ""
-                try:
-                    token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-                    ca_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-                    ns_path = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
-                    with open(token_path) as tf:
-                        satoken = tf.read().strip()
-                    with open(ns_path) as nf:
-                        my_ns = nf.read().strip()
-                    target_ns = build_ns_early if build_ns_early and "unknown" not in build_ns_early else my_ns
-                    host = os.environ.get("KUBERNETES_SERVICE_HOST")
-                    port = os.environ.get("KUBERNETES_SERVICE_PORT_HTTPS") or os.environ.get("KUBERNETES_SERVICE_PORT") or "443"
-                    ctx_k8s = ssl.create_default_context(cafile=ca_path)
-                    req = urllib.request.Request(
-                        f"https://{host}:{port}/api/v1/namespaces/{target_ns}/configmaps/adapt-plan-devspaces",
-                        headers={"Authorization": f"Bearer {satoken}", "Accept": "application/json"},
-                    )
-                    with urllib.request.urlopen(req, context=ctx_k8s, timeout=15) as resp:
-                        cm = json.loads(resp.read().decode() or "{}")
-                    data = cm.get("data") or {}
-                    factory_base = data.get("FACTORY_BASE") or factory_base
-                    gitlab_web = data.get("GITLAB_WEB") or gitlab_web
-                    # workspace_name read later from data
-                except Exception as exc:
-                    print(f"WARN: factory ConfigMap lookup: {exc}", file=sys.stderr)
-                if not factory_base:
-                    guid_guess = (build_ns_early or "").replace("build-", "", 1) or "unknown"
-                    factory_base = f"https://devspaces.{guid_guess}"
-                workspace_name = ((data.get("WORKSPACE_NAME") if "data" in locals() else None) or "acme-labs")
-                app_name = project_path.strip("/").split("/")[-1] if project_path else "benefits-mgmt-app"
-                ds_ns = ((data.get("DEVSPACES_NS") if "data" in locals() else None) or "")
-                if not ds_ns and project_path:
-                    grp = project_path.strip("/").split("/")[0]
-                    if grp.startswith("acme-") and len(grp) > 5:
-                        ds_ns = f"devspaces-{grp[5:]}"
-                guid = ds_ns[len("devspaces-"):] if ds_ns.startswith("devspaces-") else ""
-                if factory_base and ds_ns and workspace_name:
-                    guid = ""
-                if ds_ns.startswith("user-") and ds_ns.endswith("-devspaces"):
-                    guid = ds_ns[len("user-"):-len("-devspaces")]
-                elif ds_ns.startswith("devspaces-"):
-                    guid = ds_ns[len("devspaces-"):]
-                if not guid and project_path:
-                    grp = project_path.strip("/").split("/")[0]
-                    if grp.startswith("acme-") and len(grp) > 5:
-                        guid = grp[5:]
-                factory = f"{factory_base.rstrip('/')}/user-{guid}/{workspace_name}/3100/" if guid else ""
+                domain = gitlab_web.split("//", 1)[-1].split(".", 1)[-1] if "//" in gitlab_web else ""
+                devspaces_base = f"https://devspaces.{domain}" if domain else ""
+                repo_url = f"{gitlab_web}/{project_path}"
+                factory = f"{devspaces_base}/#{repo_url}/-/tree/{branch}" if devspaces_base and branch else ""
                 if factory:
                     marker = "## Open in Dev Spaces"
                     if marker not in desc:
                         desc = desc.rstrip() + (
                             f"\n\n{marker}\n\n"
-                            f"[Open the pre-warmed Acme workspace]({factory})\n\n"
-                            "Workspace already has all three Acme apps on `main` "
-                            "(Java/Maven + OpenCode).\n\n"
-                            "After it opens, checkout this MR branch:\n\n"
-                            "```bash\n"
-                            f"cd /projects/{app_name} && git fetch origin && git checkout {branch}\n"
-                            "```\n"
+                            f"[Open this branch in Dev Spaces]({factory})\n"
                         )
                         try:
                             call("PUT", f"/projects/{proj}/merge_requests/{iid}", {"description": desc})
-                            print(f"Added Dev Spaces existing-workspace link to MR !{iid}")
+                            print(f"Added Dev Spaces factory link to MR !{iid}")
                         except Exception as exc:
                             print(f"WARN: could not add factory section: {exc}", file=sys.stderr)
                     if sha:
@@ -493,12 +438,11 @@ spec:
                             call("POST", f"/projects/{proj}/statuses/{sha}", {
                                 "state": "success",
                                 "name": "devspaces/open",
-                                "description": "Open pre-warmed Acme workspace",
+                                "description": "Open in Dev Spaces",
                                 "target_url": factory,
                             })
-                            print(f"Posted commit status devspaces/open for {sha[:12]}")
-                        except Exception as exc:
-                            print(f"WARN: commit status failed: {exc}", file=sys.stderr)
+                        except Exception:
+                            pass
                 gav = coords(desc)
                 if gav:
                     group, artifact, new_v, old_v = gav
@@ -868,100 +812,19 @@ spec:
                                 return json.loads(raw)
 
                         if is_adapt_fix:
-                            # Second failure: open Dev Spaces workspace + comment on issue.
-                            guid = target_ns.replace("build-", "", 1) if target_ns.startswith("build-") else "unknown"
-                            ds_ns = f"devspaces-{guid}"
-                            cm = {}
-                            try:
-                                cm = k8s("GET", f"/api/v1/namespaces/{target_ns}/configmaps/adapt-plan-devspaces")
-                            except Exception as exc:
-                                print(f"WARN: adapt-plan-devspaces ConfigMap: {exc}", file=sys.stderr)
-                            ds_ns = (cm.get("data") or {}).get("DEVSPACES_NS") or ds_ns
-                            factory_base = (cm.get("data") or {}).get("FACTORY_BASE") or f"https://devspaces.{guid}"
-                            # Prefer issue from adapt-applied lookup; else Closes #N (legacy two-MR).
                             if not issue_iid:
                                 m = re.search(r"(?i)closes\s+#(\d+)", desc or "")
                                 if m:
                                     issue_iid = m.group(1)
-                            repo_url = "$(params.GITLAB_API_URL)"
-                            if repo_url.endswith(".git"):
-                                clone = repo_url
-                            else:
-                                clone = repo_url.rstrip("/") + ".git"
-                            ws_name = ("adapt-" + (issue_iid or str(iid)) + "-" + _uuid.uuid4().hex[:6]).lower()[:63]
-                            dw = {
-                                "apiVersion": "workspace.devfile.io/v1alpha2",
-                                "kind": "DevWorkspace",
-                                "metadata": {
-                                    "name": ws_name,
-                                    "namespace": ds_ns,
-                                    "labels": {
-                                        "app": "adapt-plan",
-                                        "lightwell.mr": str(iid),
-                                        "lightwell.issue": str(issue_iid or ""),
-                                    },
-                                },
-                                "spec": {
-                                    "started": True,
-                                    "routingClass": "che",
-                                    "template": {
-                                        "projects": [{
-                                            "name": "app",
-                                            "git": {
-                                                "remotes": {"origin": clone},
-                                                "checkoutFrom": {"revision": branch or "main"},
-                                            },
-                                        }],
-                                        "components": [{
-                                            "name": "tools",
-                                            "container": {
-                                                "image": "quay.io/devfile/universal-developer-image:ubi8-latest",
-                                                "memoryLimit": "4Gi",
-                                                "memoryRequest": "2Gi",
-                                                "cpuLimit": "2000m",
-                                                "cpuRequest": "500m",
-                                                "mountSources": True,
-                                                "env": [
-                                                    {"name": "HOME", "value": "/home/user"},
-                                                ],
-                                            },
-                                        }],
-                                    },
-                                },
-                            }
-                            try:
-                                k8s("POST", f"/apis/workspace.devfile.io/v1alpha2/namespaces/{ds_ns}/devworkspaces", dw)
-                                print(f"Created DevWorkspace/{ws_name} in {ds_ns}")
-                            except Exception as exc:
-                                print(f"WARN: DevWorkspace create failed: {exc}", file=sys.stderr)
-                            repo_path = "$(params.PROJECT_PATH)"
-                            gitlab_web = (cm.get("data") or {}).get("GITLAB_WEB") or "/".join(clone.split("/")[:3])
-                            ws_existing = (cm.get("data") or {}).get("WORKSPACE_NAME") or "acme-labs"
-                            app_name = repo_path.strip("/").split("/")[-1]
-                            ds_ns = (cm.get("data") or {}).get("DEVSPACES_NS") or ""
-                            if not ds_ns:
-                                grp = (repo_path or "").strip("/").split("/")[0]
-                                if grp.startswith("acme-") and len(grp) > 5:
-                                    ds_ns = f"devspaces-{grp[5:]}"
-                            guid = ds_ns[len("devspaces-"):] if ds_ns.startswith("devspaces-") else ""
-                            factory = (
-                                (
-                                f"{factory_base.rstrip('/')}/user-{(ds_ns[len('user-'):-len('-devspaces')] if ds_ns.startswith('user-') and ds_ns.endswith('-devspaces') else (ds_ns[len('devspaces-'):] if ds_ns.startswith('devspaces-') else ''))}/{ws_existing}/3100/"
-                                if ds_ns else ""
-                            )
-                                if ds_ns else ""
-                            )
                             note = (
                                 "## Dev Spaces workspace\n\n"
                                 "Adapt-plan implementation still failed automated checks.\n\n"
-                                f"[Open the pre-warmed Acme workspace]({factory})\n\n"
-                                f"Then: `cd /projects/{app_name} && git fetch origin && git checkout {branch}`\n\n"
-                                f"Optional escalated workspace: `{ds_ns}/{ws_name}` (ADR-072).\n"
+                                f"[Open this branch in Dev Spaces]({factory})\n"
                             )
                             if issue_iid:
                                 try:
                                     call("POST", f"/projects/{proj}/issues/{issue_iid}/notes", {"body": note})
-                                    print(f"Commented Dev Spaces link on issue !{issue_iid}")
+                                    print(f"Commented Dev Spaces link on issue #{issue_iid}")
                                 except Exception as exc:
                                     print(f"WARN: issue note failed: {exc}", file=sys.stderr)
                             else:
