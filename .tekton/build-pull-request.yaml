@@ -1,7 +1,7 @@
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
-  name: wire-transfer-svc-pull-request
+  name: wire-transfer-svc-pr-check
   annotations:
     # Runs on the MR branch while the merge request is open, so a remediation
     # is verified *before* anyone merges it. build-push-to-main only fires
