@@ -34,6 +34,11 @@ spec:
       - name: commit-title
       - name: tpa-internal-url
       - name: maven-mirror-url
+    results:
+      - name: IMAGE_URL
+        value: $(tasks.build-image.results.IMAGE_URL)
+      - name: IMAGE_DIGEST
+        value: $(tasks.build-image.results.IMAGE_DIGEST)
     tasks:
       - name: fetch-source
         taskRef:
