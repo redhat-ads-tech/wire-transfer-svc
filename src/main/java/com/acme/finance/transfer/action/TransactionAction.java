@@ -16,6 +16,7 @@ import org.apache.struts.action.ActionMessages;
 
 import com.acme.finance.transfer.dao.AccountDAO;
 import com.acme.finance.transfer.form.TransactionForm;
+import com.acme.finance.transfer.partner.SwiftMessageParseException;
 import com.acme.finance.transfer.partner.SwiftMessageParser;
 
 /**
@@ -42,9 +43,21 @@ public class TransactionAction extends Action {
             // Optional partner-bank SWIFT XML on the request (settlement ingest).
             String swiftXml = request.getParameter("swiftMessage");
             if (swiftXml != null && !swiftXml.trim().isEmpty()) {
-                // Propagates JSONException today; adapt-plan should catch at this
-                // boundary after the org.json nesting-depth remediation lands.
-                request.setAttribute("swiftJson", swiftMessageParser.toJsonArray(swiftXml));
+                // The remediated org.json jar rejects nesting deeper than 512.
+                // Treat partner input as untrusted: reject it at the web
+                // boundary with a client-safe error instead of leaking a
+                // parser failure or continuing settlement with bad data.
+                try {
+                    request.setAttribute(
+                            "swiftJson",
+                            swiftMessageParser.toJsonArray(swiftXml));
+                } catch (SwiftMessageParseException e) {
+                    log.warn("Rejected partner SWIFT message: " + e.getMessage());
+                    request.setAttribute(
+                            "errorMessage",
+                            "Invalid partner SWIFT message: " + e.getMessage());
+                    return mapping.findForward("error");
+                }
             }
 
             Long accountId = Long.parseLong(txForm.getAccountId());
