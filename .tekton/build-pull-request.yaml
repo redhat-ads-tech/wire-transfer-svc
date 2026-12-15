@@ -737,6 +737,7 @@ spec:
                     bundle = {
                         "project_path": project_path,
                         "mr_iid": int(iid) if str(iid).isdigit() else iid,
+                        "source_branch": branch,
                         "pipeline_run": run_name,
                         "failing": [{"check": lab, "status": st} for lab, st in not_green],
                         "results": results,
