@@ -53,8 +53,20 @@ spec:
         params:
           - { name: URL, value: "$(params.repo-url)" }
           - { name: REVISION, value: "$(params.revision)" }
-      - name: run-tests
+      - name: verify-dependency-signatures
         runAfter: [fetch-source]
+        taskRef:
+          name: verify-dependency-signatures
+        workspaces:
+          - { name: source, workspace: source }
+          - { name: maven_settings, workspace: maven-settings }
+        params:
+          - { name: REPO_URL, value: "$(params.repo-url)" }
+          - { name: REVISION, value: "$(params.revision)" }
+          - { name: COMMIT_TITLE, value: "$(params.commit-title)" }
+          - { name: MAVEN_MIRROR_URL, value: "$(params.maven-mirror-url)" }
+      - name: run-tests
+        runAfter: [verify-dependency-signatures]
         taskRef:
           resolver: cluster
           params:
@@ -107,6 +119,16 @@ spec:
               --label org.opencontainers.image.revision=$(params.revision)
               --build-arg=COMMIT_SHA=$(params.revision)
               '--build-arg=COMMIT_MSG=$(params.commit-title)'
+      - name: attest-dependency-report
+        runAfter: [build-image]
+        taskRef:
+          name: attest-dependency-report
+        workspaces:
+          - { name: source, workspace: source }
+          - { name: dockerconfig, workspace: docker-credentials }
+        params:
+          - { name: IMAGE, value: "$(params.image)" }
+          - { name: IMAGE_DIGEST, value: "$(tasks.build-image.results.IMAGE_DIGEST)" }
       - name: generate-upload-sbom
         runAfter: [build-image]
         workspaces:
@@ -249,7 +271,7 @@ spec:
       # and the API with the root PAT avoids the unprotect/re-protect race
       # between two apps building at the same time.
       - name: promote-to-deployment-repo
-        runAfter: [generate-upload-sbom]
+        runAfter: [generate-upload-sbom, attest-dependency-report]
         taskSpec:
           params:
             - { name: APP_NAME }

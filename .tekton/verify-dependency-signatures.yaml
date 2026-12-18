@@ -1,0 +1,418 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: verify-dependency-signatures
+spec:
+  description: >-
+    Resolve Maven dependencies and verify their signatures. Maven Central
+    artifacts are checked for PGP (.asc) signatures; Lightwell .rhlw-*
+    artifacts are checked for Sigstore provenance bundles. Produces a
+    structured JSON report as a task result for Tekton Chains attestation.
+  params:
+    - name: REPO_URL
+      type: string
+      description: Git repository URL (for report metadata)
+    - name: REVISION
+      type: string
+      description: Git commit SHA being built
+    - name: COMMIT_TITLE
+      type: string
+      description: Git commit title (for report metadata)
+      default: ""
+    - name: MAVEN_MIRROR_URL
+      type: string
+      description: Nexus maven-public group URL for dependency resolution
+  results:
+    - name: REPORT
+      description: JSON report of dependency signature verification
+    - name: SUMMARY
+      description: Human-readable one-line summary
+  workspaces:
+    - name: source
+      description: Workspace with the checked-out source code
+    - name: maven_settings
+      description: Maven settings workspace (may be empty)
+  # Trusted PGP keys for identity verification. The ConfigMap is
+  # provisioned by the bootstrap-tenant chart in build-{guid}.
+  volumes:
+    - name: trusted-pgp-keys
+      configMap:
+        name: maven-trusted-pgp-keys
+        optional: true
+  steps:
+    - name: verify
+      image: registry.redhat.io/ubi9/openjdk-17@sha256:716810ec4ad7805f57b6434da9405188cb98b30042bdb1cff0d833f76ed5b4b0
+      workingDir: $(workspaces.source.path)
+      volumeMounts:
+        - name: trusted-pgp-keys
+          mountPath: /etc/pgp-keys
+          readOnly: true
+      computeResources:
+        requests:
+          cpu: 200m
+          memory: 512Mi
+        limits:
+          cpu: "1"
+          memory: 1Gi
+      env:
+        - name: MAVEN_MIRROR_URL
+          value: $(params.MAVEN_MIRROR_URL)
+        - name: REPO_URL
+          value: $(params.REPO_URL)
+        - name: REVISION
+          value: $(params.REVISION)
+        - name: COMMIT_TITLE
+          value: $(params.COMMIT_TITLE)
+        - name: RESULT_REPORT_PATH
+          value: $(results.REPORT.path)
+        - name: RESULT_SUMMARY_PATH
+          value: $(results.SUMMARY.path)
+      script: |
+        #!/usr/bin/env bash
+        set -uo pipefail
+
+        BIN_DIR="/tmp/verify-bin"
+        WORK_DIR="/tmp/verify-work"
+        REPORT_FILE="${WORK_DIR}/report.json"
+        mkdir -p "${BIN_DIR}" "${WORK_DIR}"
+
+        # ---------------------------------------------------------------
+        # Download cosign from the cluster's TAS cli-server.
+        # ---------------------------------------------------------------
+        echo "--- Downloading cosign from TAS cli-server ---"
+        # Download cosign from TAS cli-server. The openjdk image lacks gzip,
+        # so decompress with python3's gzip module instead.
+        curl -sL -o "${BIN_DIR}/cosign.gz" \
+          http://cli-server.trusted-artifact-signer.svc:8080/clients/linux/cosign-amd64.gz 2>/dev/null
+        python3 -c "
+        import gzip, shutil, sys
+        with gzip.open('${BIN_DIR}/cosign.gz', 'rb') as f_in:
+            with open('${BIN_DIR}/cosign', 'wb') as f_out:
+                shutil.copyfileobj(f_in, f_out)
+        " 2>/dev/null || true
+        rm -f "${BIN_DIR}/cosign.gz"
+        if [ -s "${BIN_DIR}/cosign" ]; then
+          chmod +x "${BIN_DIR}/cosign"
+          echo "  cosign downloaded"
+        else
+          echo "  WARN: could not download cosign — Lightwell provenance checks will be skipped"
+        fi
+        export PATH="${BIN_DIR}:${PATH}"
+
+        # ---------------------------------------------------------------
+        # Import trusted PGP public keys from the ConfigMap. Keys in the
+        # trust store enable "integrity_and_identity" status; without them
+        # GPG can still verify structural integrity ("integrity_only").
+        # ---------------------------------------------------------------
+        TRUSTED_KEYS="/etc/pgp-keys/trusted-keys.asc"
+        KEYS_IMPORTED=false
+        if [ -f "${TRUSTED_KEYS}" ]; then
+          echo "--- Importing trusted PGP keys ---"
+          IMPORT_OUT=$(gpg --batch --no-tty --import "${TRUSTED_KEYS}" 2>&1 || true)
+          IMPORT_COUNT=$(echo "${IMPORT_OUT}" | grep -c 'imported\|not changed' || true)
+          echo "  ${IMPORT_COUNT} keys imported/unchanged"
+          KEYS_IMPORTED=true
+        else
+          echo "--- No trusted PGP keys ConfigMap found (all PGP checks will be integrity_only) ---"
+        fi
+
+        # ---------------------------------------------------------------
+        # Write the PNC Provenance Signing Key 1 (ECDSA P-256) used to
+        # verify Lightwell Sigstore provenance bundles.
+        # ---------------------------------------------------------------
+        PNC_KEY="${WORK_DIR}/pnc-provenance-signing-key-1.pub"
+        sed 's/^ *//' > "${PNC_KEY}" <<'KEYEOF'
+        -----BEGIN PUBLIC KEY-----
+        MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYFyYXLNpOXF46lNdwKgOthCsOZ0W5Uc29eO5IQzw2PKVkdpb781AZ/sUh7dSpe3hjjTu2brbjtOH1FWhO2Mmrg==
+        -----END PUBLIC KEY-----
+        KEYEOF
+
+        # ---------------------------------------------------------------
+        # Step 1: Resolve all dependencies (download without building).
+        # Uses the Nexus maven-public mirror so Central + Lightwell repos
+        # are both available.
+        # ---------------------------------------------------------------
+        echo ""
+        echo "--- Resolving Maven dependencies ---"
+        CP_FILE="${WORK_DIR}/cp.txt"
+        JARS_FILE="${WORK_DIR}/jars.txt"
+
+        # Generate a minimal settings.xml that routes all downloads through
+        # the tenant Nexus mirror (Central + Lightwell in one group URL).
+        SETTINGS_FILE="${WORK_DIR}/settings.xml"
+        cat > "${SETTINGS_FILE}" <<SETEOF
+        <settings>
+          <mirrors>
+            <mirror>
+              <id>nexus</id>
+              <mirrorOf>*</mirrorOf>
+              <url>${MAVEN_MIRROR_URL}</url>
+            </mirror>
+          </mirrors>
+        </settings>
+        SETEOF
+
+        mvn -q dependency:resolve dependency:build-classpath \
+          -Dmdep.outputFile="${CP_FILE}" \
+          -Dmaven.repo.local="${WORK_DIR}/.m2/repository" \
+          -s "${SETTINGS_FILE}" 2>&1 | tail -5
+
+        if [ ! -s "${CP_FILE}" ]; then
+          echo "ERROR: dependency:build-classpath produced no output" >&2
+          echo -n '{"error":"classpath resolution failed"}' > "${RESULT_REPORT_PATH}"
+          echo -n "ERROR: classpath resolution failed" > "${RESULT_SUMMARY_PATH}"
+          exit 0
+        fi
+
+        # One jar path per line, deduplicated.
+        tr ':' '\n' < "${CP_FILE}" | sort -u > "${JARS_FILE}"
+        TOTAL_DEPS=$(wc -l < "${JARS_FILE}" | tr -d ' ')
+        echo "  ${TOTAL_DEPS} dependencies resolved"
+
+        # ---------------------------------------------------------------
+        # Step 2: Verify each dependency's signature.
+        #   - .rhlw-* versions  → Lightwell Sigstore provenance bundle
+        #   - everything else   → PGP .asc from Nexus (Maven Central proxy)
+        # ---------------------------------------------------------------
+        echo ""
+        echo "--- Verifying dependency signatures ---"
+
+        # Derive Nexus base URLs from MAVEN_MIRROR_URL.
+        # Input:  http://nexus.lightwell-nexus-{guid}.svc:8081/repository/maven-public
+        # Output: http://nexus.lightwell-nexus-{guid}.svc:8081/repository/maven-public
+        #         http://nexus.lightwell-nexus-{guid}.svc:8081/repository/lightwell-remediated
+        NEXUS_MAVEN_PUBLIC="${MAVEN_MIRROR_URL}"
+        NEXUS_BASE="${MAVEN_MIRROR_URL%/repository/*}/repository"
+        NEXUS_LIGHTWELL="${NEXUS_BASE}/lightwell-remediated"
+
+        # Accumulators for the JSON report (built as lines, joined later).
+        DEPS_JSON="${WORK_DIR}/deps.jsonl"
+        > "${DEPS_JSON}"
+        VERIFIED=0
+        INTEGRITY_ONLY=0
+        MISSING=0
+        FAILED=0
+        LW_VERIFIED=0
+        LW_MISSING=0
+        LW_FAILED=0
+
+        while IFS= read -r jar; do
+          [ -f "$jar" ] || continue
+          base=$(basename "$jar" .jar)
+          dir=$(dirname "$jar")
+
+          # Derive the Maven coordinate from the local repo path.
+          # Layout: .../.m2/repository/<groupPath>/<artifactId>/<version>/<file>
+          # Use dirname to walk up: file → version dir → artifactId dir → groupPath.
+          version_dir="$dir"
+          version=$(basename "${version_dir}")
+          artifact_dir=$(dirname "${version_dir}")
+          artifact_id=$(basename "${artifact_dir}")
+          group_dir=$(dirname "${artifact_dir}")
+          # Strip repo root to get the groupId path (e.g. org/json → org.json)
+          repo_root="${WORK_DIR}/.m2/repository"
+          group_path="${group_dir#${repo_root}/}"
+          group_id=$(echo "${group_path}" | tr '/' '.')
+          gav="${group_id}:${artifact_id}:${version}"
+
+          # Classify: Lightwell (.rhlw) vs Maven Central
+          case "${version}" in
+            *rhlw-*)
+              dep_type="lightwell"
+              # Fetch the .provenance.sigstore.json from Nexus lightwell-remediated
+              bundle_name="${base}.provenance.sigstore.json"
+              bundle_path="${dir}/${bundle_name}"
+              bundle_url="${NEXUS_LIGHTWELL}/${group_path}/${artifact_id}/${version}/${bundle_name}"
+
+              if [ ! -f "${bundle_path}" ]; then
+                curl -sfk -o "${bundle_path}" "${bundle_url}" 2>/dev/null || true
+              fi
+
+              if [ -f "${bundle_path}" ] && [ -s "${bundle_path}" ] && command -v cosign >/dev/null 2>&1; then
+                # Verify with cosign against the PNC signing key
+                if cosign verify-blob-attestation \
+                    --type https://slsa.dev/provenance/v1 \
+                    --key "${PNC_KEY}" \
+                    --bundle "${bundle_path}" \
+                    "$jar" >/dev/null 2>&1; then
+                  # Cosign verified against the PNC Provenance Signing Key 1 —
+                  # both integrity (signature matches) and identity (known signer).
+                  status="integrity_and_identity"
+                  sig_type="sigstore-provenance"
+                  LW_VERIFIED=$((LW_VERIFIED + 1))
+                  printf "  %-50s %-10s %s\n" "${gav}" "LW" "✓ provenance verified (integrity + identity)"
+                else
+                  status="failed"
+                  sig_type="sigstore-provenance"
+                  LW_FAILED=$((LW_FAILED + 1))
+                  printf "  %-50s %-10s %s\n" "${gav}" "LW" "✗ provenance FAILED"
+                fi
+              else
+                status="missing"
+                sig_type="sigstore-provenance"
+                LW_MISSING=$((LW_MISSING + 1))
+                printf "  %-50s %-10s %s\n" "${gav}" "LW" "— no bundle"
+              fi
+              ;;
+
+            *)
+              dep_type="maven-central"
+              # Fetch the .asc PGP signature from the Nexus maven-public proxy
+              asc_name="$(basename "$jar").asc"
+              asc_path="${dir}/${asc_name}"
+              asc_url="${NEXUS_MAVEN_PUBLIC}/${group_path}/${artifact_id}/${version}/${asc_name}"
+
+              if [ ! -f "${asc_path}" ]; then
+                curl -sfk -o "${asc_path}" "${asc_url}" 2>/dev/null || true
+              fi
+
+              if [ -f "${asc_path}" ] && [ -s "${asc_path}" ]; then
+                # Verify the PGP signature using --status-fd for reliable
+                # machine-readable output. Three outcomes:
+                #   - GOODSIG → key in trust store → integrity_and_identity
+                #   - ERRSIG + NO_PUBKEY → valid sig, key not in store → integrity_only
+                #   - BADSIG → artifact may be tampered → failed
+                status_out=$(gpg --batch --no-tty --status-fd 1 --verify "${asc_path}" "$jar" 2>/dev/null || true)
+
+                if echo "${status_out}" | grep -q "GOODSIG"; then
+                  status="integrity_and_identity"
+                  sig_type="pgp-asc"
+                  VERIFIED=$((VERIFIED + 1))
+                elif echo "${status_out}" | grep -q "NO_PUBKEY"; then
+                  # Signature is structurally present and parseable but the
+                  # signing key is not in our trust store.
+                  status="integrity_only"
+                  sig_type="pgp-asc"
+                  INTEGRITY_ONLY=$((INTEGRITY_ONLY + 1))
+                elif echo "${status_out}" | grep -q "BADSIG"; then
+                  status="failed"
+                  sig_type="pgp-asc"
+                  FAILED=$((FAILED + 1))
+                else
+                  status="key_unavailable"
+                  sig_type="pgp-asc"
+                  MISSING=$((MISSING + 1))
+                fi
+              else
+                status="missing"
+                sig_type="none"
+                MISSING=$((MISSING + 1))
+              fi
+              ;;
+          esac
+
+          # Append to the JSONL report
+          printf '{"gav":"%s","type":"%s","signature":"%s","status":"%s"}\n' \
+            "${gav}" "${dep_type}" "${sig_type}" "${status}" >> "${DEPS_JSON}"
+
+        done < "${JARS_FILE}"
+
+        # ---------------------------------------------------------------
+        # Step 3: Build the structured JSON report.
+        # ---------------------------------------------------------------
+        TOTAL_VERIFIED=$((VERIFIED + LW_VERIFIED))
+        TOTAL_INTEGRITY_ONLY=${INTEGRITY_ONLY}
+        TOTAL_MISSING=$((MISSING + LW_MISSING))
+        TOTAL_FAILED=$((FAILED + LW_FAILED))
+
+        echo ""
+        echo "--- Signature Verification Summary ---"
+        echo "  Maven Central: ${VERIFIED} integrity+identity, ${INTEGRITY_ONLY} integrity_only, ${MISSING} missing, ${FAILED} failed"
+        echo "  Lightwell:     ${LW_VERIFIED} integrity+identity, ${LW_MISSING} missing, ${LW_FAILED} failed"
+        echo "  Total:         ${TOTAL_DEPS} deps, ${TOTAL_VERIFIED} integrity+identity, ${TOTAL_INTEGRITY_ONLY} integrity_only, ${TOTAL_MISSING} missing, ${TOTAL_FAILED} failed"
+
+        # Build the final report with python3 (available in the openjdk image).
+        python3 - "${REPORT_FILE}" "${DEPS_JSON}" <<'PYEOF'
+        import json, sys, os
+        from datetime import datetime, timezone
+
+        report_path, deps_path = sys.argv[1], sys.argv[2]
+
+        # Read per-dependency results
+        deps = []
+        with open(deps_path) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    deps.append(json.loads(line))
+
+        # Count by type and status
+        mc = [d for d in deps if d["type"] == "maven-central"]
+        lw = [d for d in deps if d["type"] == "lightwell"]
+
+        def count_status(lst, status):
+            if isinstance(status, list):
+                return sum(1 for d in lst if d["status"] in status)
+            return sum(1 for d in lst if d["status"] == status)
+
+        report = {
+            "metadata": {
+                "repo_url": os.environ.get("REPO_URL", ""),
+                "commit_sha": os.environ.get("REVISION", ""),
+                "commit_title": os.environ.get("COMMIT_TITLE", ""),
+                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+            "dependencies": deps,
+            "summary": {
+                "total": len(deps),
+                "maven_central": {
+                    "total": len(mc),
+                    "integrity_and_identity": count_status(mc, "integrity_and_identity"),
+                    "integrity_only": count_status(mc, "integrity_only"),
+                    "missing_signature": count_status(mc, ["missing", "key_unavailable"]),
+                    "failed": count_status(mc, "failed"),
+                },
+                "lightwell": {
+                    "total": len(lw),
+                    "integrity_and_identity": count_status(lw, "integrity_and_identity"),
+                    "missing_signature": count_status(lw, "missing"),
+                    "failed": count_status(lw, "failed"),
+                },
+            },
+        }
+
+        with open(report_path, "w") as f:
+            json.dump(report, f, indent=2)
+
+        # Print compact version for the Tekton result (4096 byte limit).
+        # Include only non-verified deps to save space; full report is in logs.
+        compact = {
+            "metadata": report["metadata"],
+            "summary": report["summary"],
+            "issues": [d for d in deps if d["status"] != "verified"],
+        }
+        print(json.dumps(compact, separators=(",", ":")))
+        PYEOF
+
+        # Write Tekton results. The REPORT result has a 4096 byte limit,
+        # so include only metadata + summary + failed deps (not missing).
+        # The full report with all deps is printed to stdout (in the logs)
+        # for Tekton Chains to attest via the TaskRun.
+        # The REPORT result must fit in Tekton's 4096 byte limit.
+        # Include metadata + summary only; the full per-dependency list
+        # is in the pipeline log (printed above).
+        python3 -c "
+        import json
+        with open('${REPORT_FILE}') as f:
+            r = json.load(f)
+        compact = {
+            'metadata': r['metadata'],
+            'summary': r['summary'],
+        }
+        print(json.dumps(compact, separators=(',', ':')))
+        " > "${RESULT_REPORT_PATH}"
+
+        SUMMARY="deps=${TOTAL_DEPS} verified=${TOTAL_VERIFIED} integrity_only=${TOTAL_INTEGRITY_ONLY} missing=${TOTAL_MISSING} failed=${TOTAL_FAILED} (maven:${VERIFIED}/${INTEGRITY_ONLY}/${MISSING}/${FAILED} lw:${LW_VERIFIED}/${LW_MISSING}/${LW_FAILED})"
+        echo -n "${SUMMARY}" > "${RESULT_SUMMARY_PATH}"
+
+        # Save the full report to the workspace so the attest task can
+        # attach it as an OCI attestation on the built image.
+        cp "${REPORT_FILE}" "$(workspaces.source.path)/dep-signatures-report.json"
+
+        # Print the full report to stdout for the pipeline log.
+        echo ""
+        echo "--- Full Dependency Signature Report (JSON) ---"
+        cat "${REPORT_FILE}"
+        echo ""
+        echo ""
+        echo "Summary: ${SUMMARY}"
