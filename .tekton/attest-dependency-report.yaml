@@ -62,7 +62,7 @@ spec:
         # -----------------------------------------------------------
         # Download cosign from the cluster's TAS cli-server.
         # -----------------------------------------------------------
-        echo "--- Downloading cosign ---"
+        echo "--- Downloading cosign from TAS cli-server ---"
         curl -sL -o "${BIN_DIR}/cosign.gz" \
           http://cli-server.trusted-artifact-signer.svc:8080/clients/linux/cosign-amd64.gz 2>/dev/null
         python3 -c "
@@ -74,7 +74,7 @@ spec:
         rm -f "${BIN_DIR}/cosign.gz"
         chmod +x "${BIN_DIR}/cosign"
         export PATH="${BIN_DIR}:${PATH}"
-        echo "  cosign ready"
+        echo "  cosign $(cosign version 2>&1 | grep GitVersion | awk '{print $2}')"
 
         # -----------------------------------------------------------
         # Set up registry credentials so cosign can push the
@@ -93,7 +93,7 @@ spec:
         echo "--- Initializing TUF trust root ---"
         cosign initialize \
           --mirror="http://tuf.trusted-artifact-signer.svc" \
-          --root="http://tuf.trusted-artifact-signer.svc/root.json" 2>/dev/null || true
+          --root="http://tuf.trusted-artifact-signer.svc/root.json"
 
         # -----------------------------------------------------------
         # Construct the image reference by digest for attestation.
@@ -115,16 +115,19 @@ spec:
         # token (audience: trusted-artifact-signer) provides the OIDC
         # identity that Fulcio uses to issue the signing certificate.
         # -----------------------------------------------------------
-        # After TUF init, cosign resolves Fulcio/Rekor endpoints from the
-        # trust root — do NOT pass --fulcio-url/--rekor-url (conflicts).
-        # The projected SA token provides the OIDC identity for Fulcio.
+        # Cosign 3.0.x labels direct signing-config uploads as cosign/sign/v1.
+        # Keep TAS signing, then let attach read the type from the signed statement.
+        BUNDLE="${BIN_DIR}/dep-signatures.sigstore.json"
         cosign attest \
           --type "https://lightwell.redhat.com/dependency-signatures/v1" \
           --predicate "${REPORT}" \
           --identity-token "/var/run/sigstore/cosign/oidc-token" \
-          --insecure-skip-verify \
+          --new-bundle-format=true \
+          --no-upload --bundle "${BUNDLE}" \
           --yes \
           "${IMAGE_REF}"
+
+        cosign attach attestation --attestation "${BUNDLE}" "${IMAGE_REF}"
 
         echo ""
         echo "  Attestation attached as OCI referrer"
