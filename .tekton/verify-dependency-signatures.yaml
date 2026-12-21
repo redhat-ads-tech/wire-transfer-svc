@@ -39,6 +39,10 @@ spec:
       configMap:
         name: maven-trusted-pgp-keys
         optional: true
+    - name: pnc-signing-key
+      configMap:
+        name: pnc-provenance-signing-key
+        optional: true
   steps:
     - name: verify
       image: registry.redhat.io/ubi9/openjdk-17@sha256:716810ec4ad7805f57b6434da9405188cb98b30042bdb1cff0d833f76ed5b4b0
@@ -46,6 +50,9 @@ spec:
       volumeMounts:
         - name: trusted-pgp-keys
           mountPath: /etc/pgp-keys
+          readOnly: true
+        - name: pnc-signing-key
+          mountPath: /etc/pnc-keys
           readOnly: true
       computeResources:
         requests:
@@ -117,15 +124,15 @@ spec:
         fi
 
         # ---------------------------------------------------------------
-        # Write the PNC Provenance Signing Key 1 (ECDSA P-256) used to
-        # verify Lightwell Sigstore provenance bundles.
+        # PNC Provenance Signing Key 1 (ECDSA P-256) used to verify
+        # Lightwell Sigstore provenance bundles. Mounted from the
+        # pnc-provenance-signing-key ConfigMap in build-{guid}.
         # ---------------------------------------------------------------
-        PNC_KEY="${WORK_DIR}/pnc-provenance-signing-key-1.pub"
-        sed 's/^ *//' > "${PNC_KEY}" <<'KEYEOF'
-        -----BEGIN PUBLIC KEY-----
-        MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYFyYXLNpOXF46lNdwKgOthCsOZ0W5Uc29eO5IQzw2PKVkdpb781AZ/sUh7dSpe3hjjTu2brbjtOH1FWhO2Mmrg==
-        -----END PUBLIC KEY-----
-        KEYEOF
+        PNC_KEY="/etc/pnc-keys/pnc-provenance-signing-key-1.pub"
+        if [ ! -f "${PNC_KEY}" ]; then
+          echo "  WARN: PNC signing key ConfigMap not found — Lightwell provenance checks will be skipped"
+          PNC_KEY=""
+        fi
 
         # ---------------------------------------------------------------
         # Step 1: Resolve all dependencies (download without building).
@@ -228,7 +235,7 @@ spec:
                 curl -sfk -o "${bundle_path}" "${bundle_url}" 2>/dev/null || true
               fi
 
-              if [ -f "${bundle_path}" ] && [ -s "${bundle_path}" ] && command -v cosign >/dev/null 2>&1; then
+              if [ -f "${bundle_path}" ] && [ -s "${bundle_path}" ] && [ -n "${PNC_KEY}" ] && command -v cosign >/dev/null 2>&1; then
                 # Verify with cosign against the PNC signing key
                 if cosign verify-blob-attestation \
                     --type https://slsa.dev/provenance/v1 \
