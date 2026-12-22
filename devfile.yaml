@@ -41,7 +41,7 @@ commands:
     exec:
       component: tools
       workingDir: /projects
-      label: Configure OpenCode for LiteLLM
+      label: Configure OpenCode for MaaS
       commandLine: |
         set +e
         mkdir -p "$HOME/.config/opencode"
