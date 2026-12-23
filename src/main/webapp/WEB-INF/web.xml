@@ -42,10 +42,21 @@
         <load-on-startup>1</load-on-startup>
     </servlet>
 
+    <!-- SWIFT XML parsing REST endpoint (CVE-2022-45688 demo) -->
+    <servlet>
+        <servlet-name>swiftParse</servlet-name>
+        <servlet-class>com.acme.finance.transfer.api.SwiftParseServlet</servlet-class>
+    </servlet>
+
     <!-- Struts Action Servlet Mapping -->
     <servlet-mapping>
         <servlet-name>action</servlet-name>
         <url-pattern>*.do</url-pattern>
+    </servlet-mapping>
+
+    <servlet-mapping>
+        <servlet-name>swiftParse</servlet-name>
+        <url-pattern>/api/swift/parse</url-pattern>
     </servlet-mapping>
 
     <!-- Session Configuration -->
