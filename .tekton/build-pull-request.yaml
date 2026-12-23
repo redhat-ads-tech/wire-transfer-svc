@@ -694,8 +694,18 @@ spec:
                              if k != "risk_class"
                              and (results.get(k) or {}).get("status") != "passed"]
 
-                lw_label = "lightwell/adapt" if not_green else "lightwell/clean"
-                lw_color = "#e24329" if not_green else "#428f41"
+                # Once adapted, keep the label even after the fix makes tests green
+                try:
+                    mr_info = call("GET", f"/projects/{proj}/merge_requests/{iid}")
+                    was_adapted = "lightwell/adapt" in (mr_info.get("labels") or [])
+                except Exception:
+                    was_adapted = False
+                if not_green or was_adapted:
+                    lw_label = "lightwell/adapt"
+                    lw_color = "#e24329"
+                else:
+                    lw_label = "lightwell/clean"
+                    lw_color = "#428f41"
                 try:
                     call("POST", f"/projects/{proj}/labels",
                          {"name": lw_label, "color": lw_color})
@@ -704,7 +714,7 @@ spec:
                 try:
                     call("PUT", f"/projects/{proj}/merge_requests/{iid}",
                          {"add_labels": lw_label,
-                          "remove_labels": "lightwell/clean" if not_green else "lightwell/adapt"})
+                          "remove_labels": "lightwell/clean" if (not_green or was_adapted) else "lightwell/adapt"})
                     print(f"Labeled MR !{iid}: {lw_label}")
                 except Exception as exc:
                     print(f"WARN: label failed: {exc}", file=sys.stderr)
