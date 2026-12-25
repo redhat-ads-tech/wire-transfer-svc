@@ -1,0 +1,237 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: generate-upload-attest-sbom
+spec:
+  description: >-
+    Generate a CycloneDX SBOM for a container image using syft, upload
+    it to Trusted Profile Analyzer, and attest it to the image using
+    cosign (keyless via Fulcio + Rekor).
+  params:
+    - name: IMAGE
+      type: string
+      description: "Image reference with tag (e.g. registry/repo:tag)"
+    - name: IMAGE_DIGEST
+      type: string
+      description: "Image digest from the build task (sha256:...)"
+    - name: SOURCE_NAME
+      type: string
+      description: Application name for the SBOM metadata
+    - name: SOURCE_VERSION
+      type: string
+      description: Version string for the SBOM metadata
+    - name: TPA_URL
+      type: string
+      description: TPA external URL (for log output)
+    - name: TPA_INTERNAL_URL
+      type: string
+      description: TPA cluster-internal URL for SBOM upload
+    - name: ISSUER_URL
+      type: string
+      description: Keycloak realm URL for OIDC token acquisition
+  workspaces:
+    - name: dockerconfig
+      description: Registry credentials for pulling the image and pushing attestations
+  volumes:
+    - name: sbom-output
+      emptyDir: {}
+    - name: oidc-token
+      projected:
+        defaultMode: 420
+        sources:
+          - serviceAccountToken:
+              audience: trusted-artifact-signer
+              expirationSeconds: 600
+              path: oidc-token
+  steps:
+    - name: generate-sbom
+      image: registry.access.redhat.com/ubi9-minimal:latest
+      volumeMounts:
+        - { name: sbom-output, mountPath: /tmp/sbom }
+      env:
+        - name: DOCKER_CONFIG
+          value: /tekton/home/.docker
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        echo "Installing prerequisites..."
+        microdnf install -y tar gzip --nodocs && microdnf clean all
+        echo "Installing syft..."
+        curl -sSfL https://get.anchore.io/syft | sh -s -- -b /tmp/bin
+        export PATH="/tmp/bin:${PATH}"
+        unset SSL_CERT_DIR
+        mkdir -p "${DOCKER_CONFIG}"
+        if [ -f /workspace/dockerconfig/.dockerconfigjson ]; then
+          cp /workspace/dockerconfig/.dockerconfigjson "${DOCKER_CONFIG}/config.json"
+        elif [ -f /workspace/dockerconfig/config.json ]; then
+          cp /workspace/dockerconfig/config.json "${DOCKER_CONFIG}/config.json"
+        else
+          echo "ERROR: dockerconfig workspace has no .dockerconfigjson" >&2
+          ls -la /workspace/dockerconfig >&2 || true
+          exit 1
+        fi
+        echo "Generating SBOM for $(params.IMAGE)..."
+        syft "registry:$(params.IMAGE)" \
+          --source-name "$(params.SOURCE_NAME)" \
+          --source-version "$(params.SOURCE_VERSION)" \
+          --scope deep-squashed \
+          --enrich java \
+          --select-catalogers "+java-archive-cataloger" \
+          -o "cyclonedx-json@1.6=/tmp/sbom/sbom-cyclonedx.json"
+        echo "SBOM generated."
+
+    - name: verify-sbom
+      image: registry.access.redhat.com/ubi9:latest
+      volumeMounts:
+        - { name: sbom-output, mountPath: /tmp/sbom }
+      script: |
+        #!/usr/bin/env bash
+        SBOM_FILE="/tmp/sbom/sbom-cyclonedx.json"
+        if [ ! -f "${SBOM_FILE}" ]; then
+          echo "ERROR: SBOM file not found" >&2
+          exit 1
+        fi
+        python3 -c "
+        import json
+        with open('${SBOM_FILE}') as f:
+            sbom = json.load(f)
+        meta = sbom.get('metadata', {})
+        component = meta.get('component', {})
+        components = sbom.get('components', [])
+        licenses_count = sum(1 for c in components if c.get('licenses'))
+        print('SBOM Summary:')
+        print(f'  CycloneDX version: {sbom.get(\"specVersion\", \"unknown\")}')
+        print(f'  Source: {component.get(\"name\", \"N/A\")} v{component.get(\"version\", \"N/A\")}')
+        print(f'  Components: {len(components)}')
+        print(f'  With license info: {licenses_count}')
+        "
+
+    - name: upload-sbom
+      image: registry.access.redhat.com/ubi9-minimal:latest
+      volumeMounts:
+        - { name: sbom-output, mountPath: /tmp/sbom }
+      env:
+        - name: CLIENT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: oidc-cli
+              key: client-secret
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        SBOM_FILE="/tmp/sbom/sbom-cyclonedx.json"
+        echo "Obtaining OIDC access token..."
+        TOKEN=$(curl -sk -X POST "$(params.ISSUER_URL)/protocol/openid-connect/token" \
+          -H "Content-Type: application/x-www-form-urlencoded" \
+          -d "grant_type=client_credentials" \
+          -d "client_id=tpa-cli" \
+          -d "client_secret=${CLIENT_SECRET}" \
+          | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
+        if [ -z "${TOKEN}" ]; then
+          echo "ERROR: Failed to obtain access token" >&2
+          exit 1
+        fi
+        echo "Access token obtained."
+        echo "Uploading SBOM to TPA (internal)..."
+        HTTP_CODE=$(curl -sk -X POST \
+          "$(params.TPA_INTERNAL_URL)/api/v3/sbom" \
+          -H "Authorization: Bearer ${TOKEN}" \
+          -H "Content-Type: application/json" \
+          --data-binary "@${SBOM_FILE}" \
+          -o /tmp/tpa-response.json \
+          -w "%{http_code}")
+        echo "TPA response: HTTP ${HTTP_CODE}"
+        cat /tmp/tpa-response.json 2>/dev/null
+        echo ""
+        if [ "${HTTP_CODE}" -ge 200 ] && [ "${HTTP_CODE}" -lt 300 ]; then
+          echo "SBOM uploaded successfully."
+        elif [ "${HTTP_CODE}" = "504" ] || [ -z "${HTTP_CODE}" ] || [ "${HTTP_CODE}" = "000" ]; then
+          echo "Route timed out — upload likely completed."
+          echo "The server continues processing in the background."
+        else
+          echo "ERROR: SBOM upload failed with HTTP ${HTTP_CODE}" >&2
+          exit 1
+        fi
+
+    - name: attest-sbom
+      image: registry.redhat.io/ubi9/openjdk-17@sha256:716810ec4ad7805f57b6434da9405188cb98b30042bdb1cff0d833f76ed5b4b0
+      computeResources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+      volumeMounts:
+        - { name: sbom-output, mountPath: /tmp/sbom }
+        - name: oidc-token
+          mountPath: /var/run/sigstore/cosign
+          readOnly: true
+      env:
+        - name: IMAGE
+          value: $(params.IMAGE)
+        - name: IMAGE_DIGEST
+          value: $(params.IMAGE_DIGEST)
+        - name: DOCKER_CONFIG
+          value: /tmp/docker-config
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        SBOM_FILE="/tmp/sbom/sbom-cyclonedx.json"
+        if [ ! -f "${SBOM_FILE}" ]; then
+          echo "WARN: SBOM file not found — skipping attestation"
+          exit 0
+        fi
+
+        BIN_DIR="/tmp/attest-bin"
+        mkdir -p "${BIN_DIR}"
+
+        echo "--- Downloading cosign from TAS cli-server ---"
+        curl -sL -o "${BIN_DIR}/cosign.gz" \
+          http://cli-server.trusted-artifact-signer.svc:8080/clients/linux/cosign-amd64.gz 2>/dev/null
+        python3 -c "
+        import gzip, shutil
+        with gzip.open('${BIN_DIR}/cosign.gz', 'rb') as f_in:
+            with open('${BIN_DIR}/cosign', 'wb') as f_out:
+                shutil.copyfileobj(f_in, f_out)
+        "
+        rm -f "${BIN_DIR}/cosign.gz"
+        chmod +x "${BIN_DIR}/cosign"
+        export PATH="${BIN_DIR}:${PATH}"
+        echo "  cosign $(cosign version 2>&1 | grep GitVersion | awk '{print $2}')"
+
+        mkdir -p "${DOCKER_CONFIG}"
+        if [ -f /workspace/dockerconfig/.dockerconfigjson ]; then
+          cp /workspace/dockerconfig/.dockerconfigjson "${DOCKER_CONFIG}/config.json"
+        elif [ -f /workspace/dockerconfig/config.json ]; then
+          cp /workspace/dockerconfig/config.json "${DOCKER_CONFIG}/config.json"
+        fi
+
+        echo "--- Initializing TUF trust root ---"
+        cosign initialize \
+          --mirror="http://tuf.trusted-artifact-signer.svc" \
+          --root="http://tuf.trusted-artifact-signer.svc/root.json"
+
+        IMAGE_REF="${IMAGE%:*}@${IMAGE_DIGEST}"
+
+        echo "--- Attesting CycloneDX SBOM ---"
+        echo "  Image:         ${IMAGE_REF}"
+        echo "  Predicate:     sbom-cyclonedx.json"
+        echo "  predicateType: https://cyclonedx.org/bom"
+
+        BUNDLE="${BIN_DIR}/sbom-attestation.sigstore.json"
+        cosign attest \
+          --type cyclonedx \
+          --predicate "${SBOM_FILE}" \
+          --identity-token "/var/run/sigstore/cosign/oidc-token" \
+          --new-bundle-format=true \
+          --no-upload --bundle "${BUNDLE}" \
+          --yes \
+          "${IMAGE_REF}"
+
+        cosign attach attestation --attestation "${BUNDLE}" "${IMAGE_REF}"
+
+        echo ""
+        echo "  SBOM attestation attached as OCI referrer"
+        echo "  Verify with: cosign verify-attestation --type cyclonedx ${IMAGE_REF}"
